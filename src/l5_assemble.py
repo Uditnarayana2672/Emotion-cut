@@ -11,11 +11,18 @@ Writes out/short.mp4
 
 Pipeline per moment: trim (re-encoded, never stream-copied - a stream copy
 would snap each cut to the nearest keyframe and drift off the chosen times),
-scale-to-cover then centre-crop to 1080x1920, burn captions. The finished
-segments are then joined with the ffmpeg concat demuxer, which can stream-copy
-safely because every segment was encoded with identical parameters.
+fit to the chosen orientation, burn captions. The finished segments are then
+joined with the ffmpeg concat demuxer, which can stream-copy safely because
+every segment was encoded with identical parameters.
+
+Orientation (--orientation, default portrait):
+  portrait   1080x1920, scale-to-cover then centre-crop (fills the frame,
+             loses the sides of a 16:9 source)
+  landscape  1920x1080, scale-to-fit then pad with black (keeps the whole
+             frame, letterboxes anything that is not 16:9)
 """
 
+import argparse
 import json
 import os
 import shutil
@@ -24,28 +31,49 @@ import sys
 import tempfile
 import textwrap
 
-# --- output format --------------------------------------------------------
-OUT_W, OUT_H = 1080, 1920      # 9:16
+# --- encoding -------------------------------------------------------------
 DEFAULT_FPS = 30.0
 CRF = "20"
 PRESET = "medium"
 AUDIO_BITRATE = "128k"
 AUDIO_RATE = "48000"
 
-# --- captions -------------------------------------------------------------
+# --- output formats -------------------------------------------------------
+# Caption metrics live here rather than as globals because they have to track
+# the frame: a 64px font reads well over 1920px of height and looks oversized
+# over 1080px, and the wrap width follows the frame's width.
+#
 # Captions are written as ASS, not SRT. libass renders an SRT against a default
 # 384x288 script resolution, so a pixel-looking FontSize is silently multiplied
-# by 1920/288 and MarginV pushes the text off the top of the frame. Declaring
-# PlayResX/PlayResY makes every style number below mean real output pixels.
-CAPTION_WRAP = 28              # characters per line at FONT_SIZE
+# by (height/288) and MarginV pushes the text off the top of the frame.
+# Declaring PlayResX/PlayResY makes every style number here mean real pixels.
+ORIENTATIONS = {
+    "portrait": {
+        "w": 1080, "h": 1920,
+        "fit": "crop",          # scale to cover, then centre-crop
+        "font_size": 64,
+        "wrap": 28,             # characters per line
+        "margin_h": 60,
+        "margin_v": 220,
+        "outline": 4,
+        "shadow": 2,
+    },
+    "landscape": {
+        "w": 1920, "h": 1080,
+        "fit": "pad",           # scale to fit, then pad with black
+        "font_size": 48,
+        "wrap": 42,
+        "margin_h": 80,
+        "margin_v": 90,
+        "outline": 3,
+        "shadow": 2,
+    },
+}
+DEFAULT_ORIENTATION = "portrait"
+
 CAPTION_MAX_LINES = 3
 MIN_CUE = 0.15                 # drop cues shorter than this
 FONT_NAME = "Arial"
-FONT_SIZE = 64                 # px, against PlayResY = OUT_H
-OUTLINE_PX = 4
-SHADOW_PX = 2
-MARGIN_H = 60                  # px from each side
-MARGIN_V = 220                 # px up from the bottom edge
 
 # Mirrors the L3 weights; each layer is a standalone script so they are not
 # imported. silence_ratio is negative because it subtracts from the score.
@@ -103,14 +131,14 @@ def ass_time(seconds):
     return "%d:%02d:%02d.%02d" % (int(hours), int(minutes), whole, centis)
 
 
-def wrap_caption(text):
+def wrap_caption(text, fmt):
     """Wrap to CAPTION_MAX_LINES, joined with the ASS hard break \\N.
 
     Braces are stripped because ASS treats {...} as an override block, so
     transcript text containing them could otherwise inject styling.
     """
     clean = " ".join(str(text).split()).replace("{", "(").replace("}", ")")
-    lines = textwrap.wrap(clean, width=CAPTION_WRAP)
+    lines = textwrap.wrap(clean, width=fmt["wrap"])
     if len(lines) > CAPTION_MAX_LINES:
         lines = lines[:CAPTION_MAX_LINES]
         lines[-1] = lines[-1].rstrip(" .,") + "..."
@@ -133,7 +161,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
-def build_ass(moment, segments):
+def build_ass(moment, segments, fmt):
     """ASS subtitle file for one moment, timed from that segment's own zero.
 
     Captions are burned per segment before concatenation, so every cue time is
@@ -145,15 +173,16 @@ def build_ass(moment, segments):
         end = min(float(seg["end"]), moment["end"])
         if end - start < MIN_CUE:
             continue
-        text = wrap_caption(seg.get("text", ""))
+        text = wrap_caption(seg.get("text", ""), fmt)
         if not text:
             continue
         cues.append((start - moment["start"], end - moment["start"], text))
 
     header = ASS_HEADER % {
-        "w": OUT_W, "h": OUT_H, "font": FONT_NAME, "size": FONT_SIZE,
-        "outline": OUTLINE_PX, "shadow": SHADOW_PX,
-        "mh": MARGIN_H, "mv": MARGIN_V,
+        "w": fmt["w"], "h": fmt["h"], "font": FONT_NAME,
+        "size": fmt["font_size"],
+        "outline": fmt["outline"], "shadow": fmt["shadow"],
+        "mh": fmt["margin_h"], "mv": fmt["margin_v"],
     }
     events = "".join(
         "Dialogue: 0,%s,%s,Caption,,0,0,0,,%s\n"
@@ -165,10 +194,10 @@ def build_ass(moment, segments):
 
 # --- probing --------------------------------------------------------------
 
-def source_has_audio(ffprobe):
+def source_has_audio(ffprobe, input_path):
     proc = run([
         ffprobe, "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=index", "-of", "csv=p=0", INPUT,
+        "-show_entries", "stream=index", "-of", "csv=p=0", input_path,
     ])
     return bool(proc.stdout.strip())
 
@@ -198,30 +227,45 @@ def output_fps():
 
 # --- rendering ------------------------------------------------------------
 
-def video_filter(ass_name):
-    """Scale to cover 1080x1920, centre-crop, then burn captions.
+def video_filter(ass_name, fmt):
+    """Fit the frame to the chosen orientation, then burn captions.
 
-    force_original_aspect_ratio=increase makes the scaled frame cover the
-    target on both axes so the crop never lands on a black bar. Captions go
-    last so they are drawn at full output size and never get cropped.
+    crop (portrait): force_original_aspect_ratio=increase scales the frame to
+    cover the target on both axes, so the centre-crop never lands on a black
+    bar - but the sides of a 16:9 source are discarded.
+
+    pad (landscape): force_original_aspect_ratio=decrease scales the frame to
+    fit inside the target, then pad centres it and fills the remainder with
+    black. Nothing is cropped, so a source that is not 16:9 gets bars.
+
+    Captions go last either way, so they are drawn at full output size and are
+    never cropped or scaled with the picture.
 
     ass_name is a bare filename and ffmpeg runs with cwd set to the work
     directory: a Windows absolute path would need its drive colon escaped
     inside the filter graph, which is a well-known footgun.
     """
-    chain = [
-        "scale=%d:%d:force_original_aspect_ratio=increase" % (OUT_W, OUT_H),
-        "crop=%d:%d" % (OUT_W, OUT_H),
-        "setsar=1",
-    ]
+    width, height = fmt["w"], fmt["h"]
+    if fmt["fit"] == "pad":
+        chain = [
+            "scale=%d:%d:force_original_aspect_ratio=decrease" % (width, height),
+            "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black" % (width, height),
+        ]
+    else:
+        chain = [
+            "scale=%d:%d:force_original_aspect_ratio=increase" % (width, height),
+            "crop=%d:%d" % (width, height),
+        ]
+    chain.append("setsar=1")
     if ass_name:
         chain.append("subtitles=%s" % ass_name)
     return ",".join(chain)
 
 
-def render_segment(ffmpeg, index, moment, segments, has_audio, fps, work_dir):
-    """One re-encoded, cropped, captioned segment."""
-    ass_text, cue_count = build_ass(moment, segments)
+def render_segment(ffmpeg, index, moment, segments, has_audio, fps, work_dir,
+                   fmt, input_path):
+    """One re-encoded, reframed, captioned segment."""
+    ass_text, cue_count = build_ass(moment, segments, fmt)
     ass_name = ""
     if ass_text:
         ass_name = "seg_%03d.ass" % index
@@ -236,8 +280,8 @@ def render_segment(ffmpeg, index, moment, segments, has_audio, fps, work_dir):
         "-accurate_seek",
         "-ss", "%.6f" % moment["start"],
         "-t", "%.6f" % duration,
-        "-i", INPUT,
-        "-vf", video_filter(ass_name),
+        "-i", input_path,
+        "-vf", video_filter(ass_name, fmt),
         "-r", "%.6f" % fps,
         "-c:v", "libx264", "-preset", PRESET, "-crf", CRF,
         "-pix_fmt", "yuv420p",
@@ -337,10 +381,28 @@ def validate_why(document):
     return errors
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="L5 - assemble the short")
+    parser.add_argument(
+        "--orientation", choices=sorted(ORIENTATIONS), default=DEFAULT_ORIENTATION,
+        help="portrait = 1080x1920 centre-crop (default); "
+             "landscape = 1920x1080 padded, nothing cropped",
+    )
+    parser.add_argument(
+        "--input", default=INPUT, metavar="PATH",
+        help="source video (default: media/input.mp4)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    fmt = ORIENTATIONS[args.orientation]
+    input_path = os.path.abspath(args.input)
+
     ffmpeg, ffprobe = tool("ffmpeg"), tool("ffprobe")
-    if not os.path.exists(INPUT):
-        die("missing input video: %s" % INPUT)
+    if not os.path.exists(input_path):
+        die("missing input video: %s" % input_path)
     for path in (MOMENTS_JSON, TRANSCRIPT_JSON, FEATURES_JSON):
         if not os.path.exists(path):
             die("missing %s - run the earlier layers first" % path)
@@ -365,7 +427,7 @@ def main():
         die("moments.json contains no moments")
     moments.sort(key=lambda m: m["start"])
 
-    has_audio = source_has_audio(ffprobe)
+    has_audio = source_has_audio(ffprobe, input_path)
     if not has_audio:
         print("L5 note: source has no audio stream; rendering video-only",
               file=sys.stderr)
@@ -376,7 +438,8 @@ def main():
         names, cues = [], 0
         for i, moment in enumerate(moments):
             name, cue_count = render_segment(
-                ffmpeg, i, moment, segments, has_audio, fps, work_dir)
+                ffmpeg, i, moment, segments, has_audio, fps, work_dir,
+                fmt, input_path)
             names.append(name)
             cues += cue_count
             print("  segment %d/%d  %.2f-%.2fs (%.2fs, %d captions)"
@@ -392,10 +455,16 @@ def main():
         print("L5 note: short is %.2fs but %.2fs was planned"
               % (actual, planned), file=sys.stderr)
 
+    try:
+        source_label = os.path.relpath(input_path, ROOT).replace("\\", "/")
+    except ValueError:                  # different drive: keep the full path
+        source_label = input_path.replace("\\", "/")
+
     why = {
-        "source": os.path.relpath(INPUT, ROOT).replace("\\", "/"),
+        "source": source_label,
         "short": os.path.relpath(SHORT_MP4, ROOT).replace("\\", "/"),
-        "resolution": "%dx%d" % (OUT_W, OUT_H),
+        "orientation": args.orientation,
+        "resolution": "%dx%d" % (fmt["w"], fmt["h"]),
         "duration": round(actual if actual is not None else planned, 3),
         # L4 records only whether it fell back, not which path won, so that is
         # all this reports. true = a local model was tried and rejected.
@@ -419,8 +488,9 @@ def main():
     with open(WHY_JSON, "w", encoding="utf-8") as fh:
         json.dump(why, fh, indent=2, ensure_ascii=False)
 
-    print("L5 short.mp4 %dx%d %.2fs from %d moments, %d captions burned"
-          % (OUT_W, OUT_H, why["duration"], len(moments), cues))
+    print("L5 short.mp4 %s %dx%d %.2fs from %d moments, %d captions burned"
+          % (args.orientation, fmt["w"], fmt["h"], why["duration"],
+             len(moments), cues))
 
 
 if __name__ == "__main__":

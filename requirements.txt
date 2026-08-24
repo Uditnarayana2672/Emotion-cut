@@ -1,0 +1,27 @@
+# EmotionCut dependencies.
+#
+# ffmpeg is NOT a Python package - install it separately and make sure both
+# ffmpeg and ffprobe are on PATH:
+#   winget install Gyan.FFmpeg
+#
+# numpy arrives as a qai-hub-models dependency; pinned here because L2 and L3
+# both import it directly.
+
+qai-hub-models
+numpy
+
+# Required by qai_hub_models.models.whisper_base. The [whisper_base_en] extra
+# does not exist in 0.60.0 - pip silently ignores unknown extras, so this pin
+# has to be explicit or L2 fails at import with ModuleNotFoundError.
+transformers==4.56.2
+
+# transformers 4.56.2 requires huggingface-hub<1.0 and enforces it at import
+# time, so anything that drags in >=1.0 breaks L2 with an ImportError.
+huggingface-hub<1.0
+
+# Front end (app_ui.py). Not needed for `python run.py`.
+#
+# Must stay on 5.x: gradio 6.x requires huggingface-hub>=1.16, which is
+# mutually exclusive with the transformers pin above. Installing plain
+# `gradio` upgrades huggingface-hub and L2 stops importing.
+gradio<6
